@@ -1,5 +1,8 @@
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
-
+use rayon::{
+    prelude::*,
+    ThreadPool
+};
 use crate::{
     crypto::{derive_connection_key, generate_random_bytes},
     packet::{ChallengeToken, Packet, PacketType},
@@ -54,8 +57,11 @@ struct ConnectTokenEntry
 /// incoming encrypted packets from clients. The server is agnostic from the transport layer, only
 /// consuming and generating bytes that can be transported in any way desired.
 #[derive(Debug)]
-pub struct NetcodeServer {
+pub struct NetcodeServer
+{
     clients: Box<[Option<Connection>]>,
+    client_slots_by_id: HashMap<u64, usize>,
+    client_slots_by_addr: HashMap<SocketAddr, usize>,
     pending_clients: HashMap<SocketAddr, Connection>,
     connect_token_entries: HashMap<[u8; NETCODE_MAC_BYTES], ConnectTokenEntry>,
     max_connect_token_entries: usize,
@@ -145,6 +151,8 @@ impl NetcodeServer {
 
         Self {
             clients,
+            client_slots_by_id: HashMap::new(),
+            client_slots_by_addr: HashMap::new(),
             connect_token_entries: HashMap::new(),
             max_connect_token_entries: DEFAULT_MAX_CONNECT_TOKEN_ENTRIES,
             pending_clients: HashMap::new(),
@@ -212,8 +220,10 @@ impl NetcodeServer {
     }
 
     /// Returns the user data from the connected client.
-    pub fn user_data(&self, client_id: u64) -> Option<[u8; NETCODE_USER_DATA_BYTES]> {
-        if let Some(client) = find_client_by_id(&self.clients, client_id) {
+    pub fn user_data(&self, client_id: u64) -> Option<[u8; NETCODE_USER_DATA_BYTES]>
+    {
+        if let Some(client) = self.client_by_id(client_id)
+        {
             return Some(client.user_data);
         }
 
@@ -222,8 +232,10 @@ impl NetcodeServer {
 
     /// Returns the duration since the connected client last received a packet.
     /// Useful to detect users that are timing out.
-    pub fn time_since_last_received_packet(&self, client_id: u64) -> Option<Duration> {
-        if let Some(client) = find_client_by_id(&self.clients, client_id) {
+    pub fn time_since_last_received_packet(&self, client_id: u64) -> Option<Duration>
+    {
+        if let Some(client) = self.client_by_id(client_id)
+        {
             let time = self.current_time - client.last_packet_received_time;
             return Some(time);
         }
@@ -232,12 +244,21 @@ impl NetcodeServer {
     }
 
     /// Returns the client address if connected.
-    pub fn client_addr(&self, client_id: u64) -> Option<SocketAddr> {
-        if let Some(client) = find_client_by_id(&self.clients, client_id) {
+    pub fn client_addr(&self, client_id: u64) -> Option<SocketAddr>
+    {
+        if let Some(client) = self.client_by_id(client_id)
+        {
             return Some(client.addr);
         }
 
         None
+    }
+
+    fn client_by_id(&self, client_id: u64) -> Option<&Connection>
+    {
+        let slot = *self.client_slots_by_id.get(&client_id)?;
+
+        self.clients[slot].as_ref()
     }
 
     fn handle_connection_request<'a>(&mut self, addr: SocketAddr, version_info: [u8; 13], protocol_id: u64, expire_timestamp: u64, 
@@ -275,9 +296,11 @@ impl NetcodeServer {
             }
         }
 
-        let addr_already_connected = find_client_mut_by_addr(&mut self.clients, addr).is_some();
-        let id_already_connected = find_client_mut_by_id(&mut self.clients, connect_token.client_id).is_some();
-        if id_already_connected || addr_already_connected {
+        let addr_already_connected = self.client_slots_by_addr.contains_key(&addr);
+        let id_already_connected = self.client_slots_by_id.contains_key(&connect_token.client_id);
+
+        if id_already_connected || addr_already_connected
+        {
             log::debug!(
                 "Connection request denied: client {} already connected (address: {}).",
                 connect_token.client_id,
@@ -333,7 +356,8 @@ impl NetcodeServer {
         let send_key = derive_connection_key(&connect_token.server_to_client_key, &client_salt, &server_nonce);
         let receive_key = derive_connection_key(&connect_token.client_to_server_key, &client_salt, &server_nonce);
 
-        if self.clients.iter().flatten().count() >= self.max_clients {
+        if self.connected_clients() >= self.max_clients
+        {
             self.pending_clients.remove(&addr);
 
             if let Some(entry) = self.connect_token_entries.get_mut(&mac)
@@ -398,21 +422,68 @@ impl NetcodeServer {
     }
 
     /// Returns an encoded packet payload to be sent to the client
-    pub fn generate_payload_packet<'s>(&'s mut self, client_id: u64, payload: &[u8]) -> Result<(SocketAddr, &'s mut [u8]), NetcodeError> {
-        if payload.len() > NETCODE_MAX_PAYLOAD_BYTES {
+    pub fn generate_payload_packet<'s>(&'s mut self, client_id: u64, payload: &[u8]) -> Result<(SocketAddr, &'s mut [u8]), NetcodeError>
+    {
+        if payload.len() > NETCODE_MAX_PAYLOAD_BYTES
+        {
             return Err(NetcodeError::PayloadAboveLimit);
         }
 
-        if let Some(client) = find_client_mut_by_id(&mut self.clients, client_id) {
-            let packet = Packet::Payload(payload);
-            let len = encode_connection_packet(&packet, &mut self.out, self.protocol_id, client.sequence, &client.send_key)?;
-            client.sequence += 1;
-            client.last_packet_send_time = self.current_time;
+        let slot = *self.client_slots_by_id.get(&client_id).ok_or(NetcodeError::ClientNotFound)?;
+        let client = self.clients[slot].as_mut().unwrap();
 
-            return Ok((client.addr, &mut self.out[..len]));
+        encode_payload_packet(client, &mut self.out, self.protocol_id, self.current_time, payload)
+    }
+
+    pub fn generate_payload_packets<P, F>(&mut self, packets: &HashMap<u64, &[P]>, pool: &ThreadPool, parallel: bool, send: F)
+    where P: AsRef<[u8]> + Sync, F: Fn(u64, Result<(SocketAddr, &[u8]), NetcodeError>) -> bool + Sync
+    {
+        let protocol_id = self.protocol_id;
+        let current_time = self.current_time;
+
+        for &client_id in packets.keys()
+        {
+            if !self.client_slots_by_id.contains_key(&client_id)
+            {
+                send(client_id, Err(NetcodeError::ClientNotFound));
+            }
         }
 
-        Err(NetcodeError::ClientNotFound)
+        let process_client = |client: &mut Connection| {
+            let Some(payloads) = packets.get(&client.client_id) else {
+                return;
+            };
+
+            let mut buffer = [0u8; NETCODE_MAX_PACKET_BYTES];
+
+            for payload in *payloads
+            {
+                let result = encode_payload_packet(client, &mut buffer, protocol_id, current_time, payload.as_ref())
+                    .map(|(addr, bytes)| (addr, &*bytes));
+
+                let failed = result.is_err();
+
+                if !send(client.client_id, result) || failed
+                {
+                    break;
+                }
+            }
+        };
+
+        if parallel && pool.current_num_threads() > 1
+        {
+            pool.install(|| {
+                self.clients.par_iter_mut()
+                    .filter_map(Option::as_mut)
+                    .for_each(process_client);
+            });
+        }
+        else
+        {
+            self.clients.iter_mut()
+                .filter_map(Option::as_mut)
+                .for_each(process_client);
+        }
     }
 
     /// Process an packet from the especifed address. Returns a server result, check out
@@ -427,15 +498,20 @@ impl NetcodeServer {
         }
     }
 
-    fn process_packet_internal<'a, 's>(&'s mut self, addr: SocketAddr, buffer: &'a mut [u8]) -> Result<ServerResult<'a, 's>, NetcodeError> {
-        if buffer.len() < 2 + NETCODE_MAC_BYTES {
+    fn process_packet_internal<'a, 's>(&'s mut self, addr: SocketAddr, buffer: &'a mut [u8]) -> Result<ServerResult<'a, 's>, NetcodeError>
+    {
+        if buffer.len() < 2 + NETCODE_MAC_BYTES
+        {
             return Err(NetcodeError::PacketTooSmall);
         }
 
         let packet_type = buffer[0] & 0x0f;
 
         // Handle connected client
-        if let Some((slot, client)) = find_client_mut_by_addr(&mut self.clients, addr) {
+        if let Some(&slot) = self.client_slots_by_addr.get(&addr)
+        {
+            let client = self.clients[slot].as_mut().unwrap();
+
             if packet_type != PacketType::KeepAlive as u8 &&
                 packet_type != PacketType::Payload as u8 &&
                 packet_type != PacketType::Disconnect as u8
@@ -461,7 +537,11 @@ impl NetcodeServer {
                     Packet::Disconnect => {
                         client.state = ConnectionState::Disconnected;
                         let client_id = client.client_id;
+
                         self.clients[slot] = None;
+                        self.client_slots_by_id.remove(&client_id);
+                        self.client_slots_by_addr.remove(&addr);
+
                         log::trace!("Client {} requested to disconnect", client_id);
                         return Ok(ServerResult::ClientDisconnected {
                             client_id,
@@ -561,7 +641,8 @@ impl NetcodeServer {
 
                     entry.consumed = true;
 
-                    if find_client_slot_by_id(&self.clients, challenge_token.client_id).is_some() {
+                    if self.client_slots_by_id.contains_key(&challenge_token.client_id)
+                    {
                         log::debug!(
                             "Ignored connection response for Client {}, already connected.",
                             challenge_token.client_id
@@ -604,6 +685,8 @@ impl NetcodeServer {
                             let user_data: [u8; NETCODE_USER_DATA_BYTES] = pending.user_data;
 
                             self.clients[client_index] = Some(pending);
+                            self.client_slots_by_id.insert(client_id, client_index);
+                            self.client_slots_by_addr.insert(addr, client_index);
 
                             return Ok(ServerResult::ClientConnected {
                                 client_id,
@@ -669,8 +752,9 @@ impl NetcodeServer {
     }
 
     /// Returns current number of clients connected.
-    pub fn connected_clients(&self) -> usize {
-        self.clients.iter().filter(|slot| slot.is_some()).count()
+    pub fn connected_clients(&self) -> usize
+    {
+        self.client_slots_by_id.len()
     }
 
     /// Advance the server current time, and remove any pending connections that have expired.
@@ -719,9 +803,9 @@ impl NetcodeServer {
     /// # fn send_to(p: &[u8], addr: std::net::SocketAddr) {}
     /// ```
     pub fn update_client(&mut self, client_id: u64) -> ServerResult<'_, '_> {
-        let slot = match find_client_slot_by_id(&self.clients, client_id) {
+        let slot = match self.client_slots_by_id.get(&client_id) {
             None => return ServerResult::None,
-            Some(slot) => slot,
+            Some(&slot) => slot
         };
 
         if let Some(client) = &mut self.clients[slot] {
@@ -737,7 +821,10 @@ impl NetcodeServer {
                 let sequence = client.sequence;
                 let send_key = client.send_key;
                 let addr = client.addr;
+
                 self.clients[slot] = None;
+                self.client_slots_by_id.remove(&client_id);
+                self.client_slots_by_addr.remove(&addr);
 
                 let len = match encode_connection_packet(&packet, &mut self.out, self.protocol_id, sequence, &send_key) {
                     Err(e) => {
@@ -792,17 +879,22 @@ impl NetcodeServer {
         ServerResult::None
     }
 
-    pub fn is_client_connected(&self, client_id: u64) -> bool {
-        find_client_slot_by_id(&self.clients, client_id).is_some()
+    pub fn is_client_connected(&self, client_id: u64) -> bool
+    {
+        self.client_slots_by_id.contains_key(&client_id)
     }
 
     /// Disconnect an client and returns its address and a disconnect packet to be sent to them.
     // TODO: we can return Result<PacketToSend, NetcodeError>
     //       but the library user would need to be aware that he has to run
     //       the same code as Result::ClientDisconnected
-    pub fn disconnect(&mut self, client_id: u64) -> ServerResult<'_, '_> {
-        if let Some(slot) = find_client_slot_by_id(&self.clients, client_id) {
+    pub fn disconnect(&mut self, client_id: u64) -> ServerResult<'_, '_>
+    {
+        if let Some(slot) = self.client_slots_by_id.remove(&client_id)
+        {
             let client = self.clients[slot].take().unwrap();
+            self.client_slots_by_addr.remove(&client.addr);
+
             let packet = Packet::Disconnect;
 
             let len = match encode_connection_packet(&packet, &mut self.out, self.protocol_id, client.sequence, &client.send_key) {
@@ -837,26 +929,21 @@ fn encode_connection_packet(packet: &Packet<'_>, buffer: &mut [u8], protocol_id:
     packet.encode(buffer, protocol_id, Some((sequence, key)))
 }
 
-fn find_client_mut_by_id(clients: &mut [Option<Connection>], client_id: u64) -> Option<&mut Connection> {
-    clients.iter_mut().flatten().find(|c| c.client_id == client_id)
-}
+fn encode_payload_packet<'a>(client: &mut Connection, buffer: &'a mut [u8], protocol_id: u64, 
+    current_time: Duration, payload: &[u8]) -> Result<(SocketAddr, &'a mut [u8]), NetcodeError>
+{
+    if payload.len() > NETCODE_MAX_PAYLOAD_BYTES
+    {
+        return Err(NetcodeError::PayloadAboveLimit);
+    }
 
-fn find_client_by_id(clients: &[Option<Connection>], client_id: u64) -> Option<&Connection> {
-    clients.iter().flatten().find(|c| c.client_id == client_id)
-}
+    let packet = Packet::Payload(payload);
+    let len = encode_connection_packet(&packet, buffer, protocol_id, client.sequence, &client.send_key)?;
 
-fn find_client_slot_by_id(clients: &[Option<Connection>], client_id: u64) -> Option<usize> {
-    clients.iter().enumerate().find_map(|(i, c)| match c {
-        Some(c) if c.client_id == client_id => Some(i),
-        _ => None,
-    })
-}
+    client.sequence += 1;
+    client.last_packet_send_time = current_time;
 
-fn find_client_mut_by_addr(clients: &mut [Option<Connection>], addr: SocketAddr) -> Option<(usize, &mut Connection)> {
-    clients.iter_mut().enumerate().find_map(|(i, c)| match c {
-        Some(c) if c.addr == addr => Some((i, c)),
-        _ => None,
-    })
+    Ok((client.addr, &mut buffer[..len]))
 }
 
 #[cfg(test)]

@@ -84,6 +84,7 @@ pub struct RenetClient {
     current_time: Duration,
     sent_packets: BTreeMap<u64, PacketSent>,
     pending_acks: Vec<Range<u64>>,
+    serialized_packets: Vec<Payload>,
     channel_send_order: Vec<ChannelOrder>,
     send_unreliable_channels: HashMap<u8, SendChannelUnreliable>,
     receive_unreliable_channels: HashMap<u8, ReceiveChannelUnreliable>,
@@ -179,6 +180,7 @@ impl RenetClient {
             current_time: Duration::ZERO,
             sent_packets: BTreeMap::new(),
             pending_acks: Vec::new(),
+            serialized_packets: Vec::new(),
             channel_send_order,
             send_unreliable_channels,
             receive_unreliable_channels,
@@ -489,14 +491,37 @@ impl RenetClient {
         }
     }
 
+    pub fn get_packets_to_send(&mut self) -> Vec<Payload>
+    {
+        let mut packets = Vec::new();
+        let count = self.build_packets(&mut packets);
+
+        packets.truncate(count);
+
+        packets
+    }
+
+    pub(crate) fn get_cached_packets_to_send(&mut self) -> &[Payload]
+    {
+        let mut packets = std::mem::take(&mut self.serialized_packets);
+        let count = self.build_packets(&mut packets);
+
+        self.serialized_packets = packets;
+
+        &self.serialized_packets[..count]
+    }
+
     /// Returns a list of packets to be sent to the server.
     /// <p style="background:rgba(77,220,255,0.16);padding:0.5em;">
     /// <strong>Note:</strong> This should only be called by the transport layer.
     /// </p>
-    pub fn get_packets_to_send(&mut self) -> Vec<Payload> {
+    fn build_packets(&mut self, serialized_packets: &mut Vec<Payload>) -> usize
+    {
         let mut packets: Vec<Packet> = vec![];
-        if self.is_disconnected() {
-            return vec![];
+
+        if self.is_disconnected()
+        {
+            return 0;
         }
 
         let mut available_bytes = self.available_bytes_per_tick;
@@ -591,25 +616,37 @@ impl RenetClient {
         }
 
         let mut buffer = [0u8; 1400];
-        let mut serialized_packets = Vec::with_capacity(packets.len());
+        let mut packet_count = 0;
         let mut bytes_sent: u64 = 0;
+
         for packet in packets {
             let mut oct = OctetsMut::with_slice(&mut buffer);
             let len = match packet.to_bytes(&mut oct) {
                 Err(err) => {
                     self.disconnect_with_reason(DisconnectReason::PacketSerialization(err));
-                    return vec![];
+                    return 0;
                 }
                 Ok(len) => len,
             };
 
             bytes_sent += len as u64;
-            serialized_packets.push(buffer[..len].to_vec());
+
+            if let Some(packet_buffer) = serialized_packets.get_mut(packet_count)
+            {
+                packet_buffer.clear();
+                packet_buffer.extend_from_slice(&buffer[..len]);
+            } 
+            else
+            {
+                serialized_packets.push(buffer[..len].to_vec());
+            }
+
+            packet_count += 1;
         }
 
-        self.stats.sent_packets(serialized_packets.len() as u64, bytes_sent);
+        self.stats.sent_packets(packet_count as u64, bytes_sent);
 
-        serialized_packets
+        packet_count
     }
 
     fn add_pending_ack(&mut self, sequence: u64) {

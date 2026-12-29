@@ -6,6 +6,10 @@ use std::collections::{HashMap, VecDeque};
 use std::time::Duration;
 
 use bytes::Bytes;
+use rayon::{
+    prelude::*,
+    ThreadPool
+};
 
 /// Connection and disconnection events in the server.
 #[derive(Debug, PartialEq, Eq)]
@@ -21,7 +25,11 @@ pub struct RenetServer {
     events: VecDeque<ServerEvent>,
 }
 
-impl RenetServer {
+impl RenetServer
+{
+    // Connections before we start threading
+    pub const PARALLEL_CONNECTION_THRESHOLD: usize = 32;
+
     pub fn new(connection_config: ConnectionConfig) -> Self {
         Self {
             connections: HashMap::new(),
@@ -244,6 +252,26 @@ impl RenetServer {
         }
     }
 
+    pub fn update_parallel(&mut self, duration: Duration, pool: &ThreadPool)
+    {
+        if !self.should_parallelise(pool)
+        {
+            self.update(duration);
+            return;
+        }
+
+        pool.install(|| {
+            self.connections.par_iter_mut().for_each(|(_, connection)|{
+                connection.update(duration);
+            });
+        });
+    }
+
+    pub fn should_parallelise(&self, pool: &ThreadPool) -> bool
+    {
+        self.connections.len() >= Self::PARALLEL_CONNECTION_THRESHOLD && pool.current_num_threads() > 1
+    }
+
     /// Returns a list of packets to be sent to the client.
     /// <p style="background:rgba(77,220,255,0.16);padding:0.5em;">
     /// <strong>Note:</strong> This should only be called by the transport layer.
@@ -252,6 +280,24 @@ impl RenetServer {
         match self.connections.get_mut(&client_id) {
             Some(connection) => Ok(connection.get_packets_to_send()),
             None => Err(ClientNotFound),
+        }
+    }
+
+    pub fn get_packets_to_send_batch(&mut self, pool: &ThreadPool) -> HashMap<ClientId, &[Payload]>
+    {
+        if self.should_parallelise(pool)
+        {
+            pool.install(|| {
+                self.connections.par_iter_mut()
+                    .filter_map(|(&client_id, connection)| client_packets(client_id, connection))
+                    .collect()
+            })
+        }
+        else
+        {
+            self.connections.iter_mut()
+                .filter_map(|(&client_id, connection)| client_packets(client_id, connection))
+                .collect()
         }
     }
 
@@ -308,4 +354,21 @@ impl RenetServer {
 
         Ok(())
     }
+}
+
+fn client_packets(client_id: ClientId, connection: &mut RenetClient) -> Option<(ClientId, &[Payload])>
+{
+    if !connection.is_connected()
+    {
+        return None;
+    }
+
+    let packets = connection.get_cached_packets_to_send();
+
+    if packets.is_empty()
+    {
+        return None;
+    }
+
+    Some((client_id, packets))
 }

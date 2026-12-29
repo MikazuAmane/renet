@@ -3,7 +3,7 @@ use std::{
     net::{SocketAddr, UdpSocket},
     time::Duration,
 };
-
+use rayon::ThreadPool;
 use renetcode::{NetcodeServer, ServerConfig, ServerResult, NETCODE_MAX_PACKET_BYTES, NETCODE_USER_DATA_BYTES};
 
 use renet::ClientId;
@@ -18,7 +18,8 @@ pub struct NetcodeServerTransport {
     buffer: [u8; NETCODE_MAX_PACKET_BYTES],
 }
 
-impl NetcodeServerTransport {
+impl NetcodeServerTransport
+{
     pub fn new(server_config: ServerConfig, socket: UdpSocket) -> Result<Self, std::io::Error> {
         socket.set_nonblocking(true)?;
 
@@ -130,6 +131,39 @@ impl NetcodeServerTransport {
                 }
             }
         }
+    }
+
+    pub fn send_packets_parallel(&mut self, server: &mut RenetServer, pool: &ThreadPool)
+    {
+        let parallel = server.should_parallelise(pool);
+        let packets = server.get_packets_to_send_batch(pool);
+
+        if packets.is_empty()
+        {
+            return;
+        }
+
+        let socket = &self.socket;
+
+        self.netcode_server.generate_payload_packets(&packets, pool, parallel, |client_id, result| {
+            match result
+            {
+                Ok((addr, payload)) => {
+                    if let Err(e) = socket.send_to(payload, addr)
+                    {
+                        log::error!("Failed to send packet to client {client_id} ({addr}): {e}");
+                        return false;
+                    }
+
+                    true
+                }
+
+                Err(e) => {
+                    log::error!("Failed to encrypt payload packet for client {client_id}: {e}");
+                    false
+                }
+            }
+        });
     }
 }
 
