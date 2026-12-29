@@ -1,14 +1,17 @@
 use std::{collections::HashMap, net::SocketAddr, time::Duration};
 
 use crate::{
-    crypto::generate_random_bytes,
-    packet::{ChallengeToken, Packet},
+    crypto::{derive_connection_key, generate_random_bytes},
+    packet::{ChallengeToken, Packet, PacketType},
     replay_protection::ReplayProtection,
     token::PrivateConnectToken,
     NetcodeError, NETCODE_CONNECT_TOKEN_PRIVATE_BYTES, NETCODE_CONNECT_TOKEN_XNONCE_BYTES, NETCODE_KEY_BYTES, NETCODE_MAC_BYTES,
     NETCODE_MAX_CLIENTS, NETCODE_MAX_PACKET_BYTES, NETCODE_MAX_PAYLOAD_BYTES, NETCODE_MAX_PENDING_CLIENTS, NETCODE_SEND_RATE,
     NETCODE_USER_DATA_BYTES, NETCODE_VERSION_INFO,
 };
+
+const HANDSHAKE_SEQUENCE_START: u64 = 1 << 63;
+const DEFAULT_MAX_CONNECT_TOKEN_ENTRIES: usize = NETCODE_MAX_CLIENTS * 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ConnectionState {
@@ -31,14 +34,18 @@ struct Connection {
     timeout_seconds: i32,
     sequence: u64,
     expire_timestamp: u64,
+    token_mac: [u8; NETCODE_MAC_BYTES],
+    client_salt: [u8; 8],
+    server_nonce: [u8; 8],
     replay_protection: ReplayProtection,
 }
 
 #[derive(Debug, Copy, Clone)]
-struct ConnectTokenEntry {
-    time: Duration,
+struct ConnectTokenEntry
+{
     address: SocketAddr,
-    mac: [u8; NETCODE_MAC_BYTES],
+    expire_timestamp: u64,
+    consumed: bool
 }
 
 /// A server that can generate packets from connect clients, that are encrypted, or process
@@ -48,13 +55,15 @@ struct ConnectTokenEntry {
 pub struct NetcodeServer {
     clients: Box<[Option<Connection>]>,
     pending_clients: HashMap<SocketAddr, Connection>,
-    connect_token_entries: Box<[Option<ConnectTokenEntry>; NETCODE_MAX_CLIENTS * 2]>,
+    connect_token_entries: HashMap<[u8; NETCODE_MAC_BYTES], ConnectTokenEntry>,
+    max_connect_token_entries: usize,
     protocol_id: u64,
     connect_key: [u8; NETCODE_KEY_BYTES],
     max_clients: usize,
     challenge_sequence: u64,
     challenge_key: [u8; NETCODE_KEY_BYTES],
     public_addresses: Vec<SocketAddr>,
+    start_timestamp_us: u128,
     current_time: Duration,
     global_sequence: u64,
     secure: bool,
@@ -134,15 +143,17 @@ impl NetcodeServer {
 
         Self {
             clients,
-            connect_token_entries: Box::new([None; NETCODE_MAX_CLIENTS * 2]),
+            connect_token_entries: HashMap::new(),
+            max_connect_token_entries: DEFAULT_MAX_CONNECT_TOKEN_ENTRIES,
             pending_clients: HashMap::new(),
             protocol_id: config.protocol_id,
             connect_key,
             max_clients: config.max_clients,
             challenge_sequence: 0,
-            global_sequence: 0,
+            global_sequence: HANDSHAKE_SEQUENCE_START,
             challenge_key,
             public_addresses: config.public_addresses,
+            start_timestamp_us: config.current_time.as_micros(),
             current_time: config.current_time,
             secure,
             out: [0u8; NETCODE_MAX_PACKET_BYTES],
@@ -169,38 +180,33 @@ impl NetcodeServer {
         self.current_time
     }
 
-    fn find_or_add_connect_token_entry(&mut self, new_entry: ConnectTokenEntry) -> bool {
-        let mut min = Duration::MAX;
-        let mut oldest_entry = 0;
-        let mut empty_entry = false;
-        let mut matching_entry = None;
-        for (i, entry) in self.connect_token_entries.iter().enumerate() {
-            match entry {
-                Some(e) => {
-                    if e.mac == new_entry.mac {
-                        matching_entry = Some(e);
-                    }
-                    if !empty_entry && e.time < min {
-                        oldest_entry = i;
-                        min = e.time;
-                    }
-                }
-                None => {
-                    if !empty_entry {
-                        empty_entry = true;
-                        oldest_entry = i;
-                    }
-                }
+    fn find_or_add_connect_token_entry(&mut self, mac: [u8; NETCODE_MAC_BYTES], new_entry: ConnectTokenEntry) -> bool
+    {
+        if let Some(entry) = self.connect_token_entries.get(&mac)
+        {
+            return !entry.consumed && entry.address == new_entry.address;
+        }
+
+        if self.connect_token_entries.len() >= self.max_connect_token_entries
+        {
+            let current_timestamp = self.current_time.as_secs();
+
+            self.connect_token_entries.retain(|_, entry| entry.expire_timestamp > current_timestamp);
+
+            if self.connect_token_entries.len() >= self.max_connect_token_entries
+            {
+                return false;
             }
         }
 
-        if let Some(entry) = matching_entry {
-            return entry.address == new_entry.address;
-        }
-
-        self.connect_token_entries[oldest_entry] = Some(new_entry);
+        self.connect_token_entries.insert(mac, new_entry);
 
         true
+    }
+
+    pub fn set_max_connect_token_entries(&mut self, max_entries: usize)
+    {
+        self.max_connect_token_entries = max_entries;
     }
 
     /// Returns the user data from the connected client.
@@ -232,15 +238,9 @@ impl NetcodeServer {
         None
     }
 
-    fn handle_connection_request<'a>(
-        &mut self,
-        addr: SocketAddr,
-        version_info: [u8; 13],
-        protocol_id: u64,
-        expire_timestamp: u64,
-        xnonce: [u8; NETCODE_CONNECT_TOKEN_XNONCE_BYTES],
-        data: [u8; NETCODE_CONNECT_TOKEN_PRIVATE_BYTES],
-    ) -> Result<ServerResult<'a, '_>, NetcodeError> {
+    fn handle_connection_request<'a>(&mut self, addr: SocketAddr, version_info: [u8; 13], protocol_id: u64, expire_timestamp: u64, 
+        xnonce: [u8; NETCODE_CONNECT_TOKEN_XNONCE_BYTES], data: [u8; NETCODE_CONNECT_TOKEN_PRIVATE_BYTES], client_salt: [u8; 8]) -> Result<ServerResult<'a, '_>, NetcodeError>
+    {
         if version_info != *NETCODE_VERSION_INFO {
             return Err(NetcodeError::InvalidVersion);
         }
@@ -254,6 +254,11 @@ impl NetcodeServer {
         }
 
         let connect_token = PrivateConnectToken::decode(&data, self.protocol_id, expire_timestamp, &xnonce, &self.connect_key)?;
+
+        if self.secure && u128::from(connect_token.create_timestamp_us) <= self.start_timestamp_us
+        {
+            return Err(NetcodeError::Expired);
+        }
 
         // Skip host list check when unsecure
         if self.secure {
@@ -289,24 +294,38 @@ impl NetcodeServer {
 
         let mut mac = [0u8; NETCODE_MAC_BYTES];
         mac.copy_from_slice(&data[NETCODE_CONNECT_TOKEN_PRIVATE_BYTES - NETCODE_MAC_BYTES..]);
+
         let connect_token_entry = ConnectTokenEntry {
             address: addr,
-            time: self.current_time,
-            mac,
+            expire_timestamp,
+            consumed: false
         };
 
-        if !self.find_or_add_connect_token_entry(connect_token_entry) {
+        if !self.find_or_add_connect_token_entry(mac, connect_token_entry) {
             log::warn!("Connection request denied: unable to add connect token entry");
             return Ok(ServerResult::None);
         }
 
+        if self.global_sequence == u64::MAX || self.challenge_sequence == u64::MAX
+        {
+            return Err(NetcodeError::DuplicatedSequence);
+        }
+
+        let server_nonce = match self.pending_clients.get(&addr) {
+            Some(pending) if pending.token_mac == mac && pending.client_salt == client_salt => pending.server_nonce,
+            _ => generate_random_bytes()
+        };
+
+        let send_key = derive_connection_key(&connect_token.server_to_client_key, &client_salt, &server_nonce);
+        let receive_key = derive_connection_key(&connect_token.client_to_server_key, &client_salt, &server_nonce);
+
         if self.clients.iter().flatten().count() >= self.max_clients {
             self.pending_clients.remove(&addr);
-            let packet = Packet::ConnectionDenied;
+            let packet = Packet::ConnectionDenied { server_nonce };
             let len = packet.encode(
                 &mut self.out,
                 self.protocol_id,
-                Some((self.global_sequence, &connect_token.server_to_client_key)),
+                Some((self.global_sequence, &send_key))
             )?;
             self.global_sequence += 1;
             return Ok(ServerResult::PacketToSend {
@@ -317,17 +336,15 @@ impl NetcodeServer {
 
         self.challenge_sequence += 1;
         let packet = Packet::generate_challenge(
-            connect_token.client_id,
-            &connect_token.user_data,
+            connect_token.client_id, 
+            &connect_token.user_data, 
             self.challenge_sequence,
-            &self.challenge_key,
+            &self.challenge_key, 
+            server_nonce, 
+            &mac
         )?;
 
-        let len = packet.encode(
-            &mut self.out,
-            self.protocol_id,
-            Some((self.global_sequence, &connect_token.server_to_client_key)),
-        )?;
+        let len = packet.encode(&mut self.out, self.protocol_id, Some((self.global_sequence, &send_key)))?;
         self.global_sequence += 1;
 
         log::trace!("Connection request from Client {}", connect_token.client_id);
@@ -340,13 +357,39 @@ impl NetcodeServer {
             last_packet_send_time: self.current_time,
             addr,
             state: ConnectionState::PendingResponse,
-            send_key: connect_token.server_to_client_key,
-            receive_key: connect_token.client_to_server_key,
+            send_key,
+            receive_key,
             timeout_seconds: connect_token.timeout_seconds,
             expire_timestamp,
             user_data: connect_token.user_data,
-            replay_protection: ReplayProtection::new(),
+            token_mac: mac,
+            client_salt,
+            server_nonce,
+            replay_protection: ReplayProtection::new()
         });
+
+        if pending.token_mac != mac || pending.client_salt != client_salt
+        {
+            *pending = Connection {
+                confirmed: false,
+                sequence: 0,
+                client_id: connect_token.client_id,
+                last_packet_received_time: self.current_time,
+                last_packet_send_time: self.current_time,
+                addr,
+                state: ConnectionState::PendingResponse,
+                send_key,
+                receive_key,
+                timeout_seconds: connect_token.timeout_seconds,
+                expire_timestamp,
+                user_data: connect_token.user_data,
+                token_mac: mac,
+                client_salt,
+                server_nonce,
+                replay_protection: ReplayProtection::new()
+            };
+        }
+
         pending.last_packet_received_time = self.current_time;
         pending.last_packet_send_time = self.current_time;
 
@@ -364,7 +407,7 @@ impl NetcodeServer {
 
         if let Some(client) = find_client_mut_by_id(&mut self.clients, client_id) {
             let packet = Packet::Payload(payload);
-            let len = packet.encode(&mut self.out, self.protocol_id, Some((client.sequence, &client.send_key)))?;
+            let len = encode_connection_packet(&packet, &mut self.out, self.protocol_id, client.sequence, &client.send_key)?;
             client.sequence += 1;
             client.last_packet_send_time = self.current_time;
 
@@ -391,8 +434,17 @@ impl NetcodeServer {
             return Err(NetcodeError::PacketTooSmall);
         }
 
+        let packet_type = buffer[0] & 0x0f;
+
         // Handle connected client
         if let Some((slot, client)) = find_client_mut_by_addr(&mut self.clients, addr) {
+            if packet_type != PacketType::KeepAlive as u8 &&
+                packet_type != PacketType::Payload as u8 &&
+                packet_type != PacketType::Disconnect as u8
+            {
+                return Ok(ServerResult::None);
+            }
+
             let (_, packet) = Packet::decode(
                 buffer,
                 self.protocol_id,
@@ -444,13 +496,23 @@ impl NetcodeServer {
 
         // Handle pending client
         if let Some(pending) = self.pending_clients.get_mut(&addr) {
+            if packet_type != PacketType::ConnectionRequest as u8 && packet_type != PacketType::Response as u8
+            {
+                return Ok(ServerResult::None);
+            }
+
+            if self.current_time.as_secs() >= pending.expire_timestamp
+            {
+                return Ok(ServerResult::None);
+            }
+
             let (_, packet) = Packet::decode(
                 buffer,
                 self.protocol_id,
                 Some(&pending.receive_key),
                 Some(&mut pending.replay_protection),
             )?;
-            pending.last_packet_received_time = self.current_time;
+
             log::trace!("Received packet from pending client ({}): {:?}", addr, packet.packet_type());
             match packet {
                 Packet::ConnectionRequest {
@@ -459,14 +521,30 @@ impl NetcodeServer {
                     data,
                     xnonce,
                     version_info,
+                    client_salt
                 } => {
-                    return self.handle_connection_request(addr, version_info, protocol_id, expire_timestamp, xnonce, data);
+                    return self.handle_connection_request(addr, version_info, protocol_id, expire_timestamp, xnonce, data, client_salt);
                 }
                 Packet::Response {
                     token_data,
                     token_sequence,
                 } => {
-                    let challenge_token = ChallengeToken::decode(token_data, token_sequence, &self.challenge_key)?;
+                    let challenge_token = ChallengeToken::decode(token_data, token_sequence, &self.challenge_key, &pending.token_mac)?;
+
+                    if challenge_token.client_id != pending.client_id
+                    {
+                        return Ok(ServerResult::None);
+                    }
+
+                    let Some(entry) = self.connect_token_entries.get(&pending.token_mac) else {
+                        return Ok(ServerResult::None);
+                    };
+
+                    if entry.consumed || entry.address != addr || entry.expire_timestamp <= self.current_time.as_secs()
+                    {
+                        return Ok(ServerResult::None);
+                    }
+
                     let mut pending = self.pending_clients.remove(&addr).unwrap();
                     if find_client_slot_by_id(&self.clients, challenge_token.client_id).is_some() {
                         log::debug!(
@@ -477,7 +555,15 @@ impl NetcodeServer {
                     }
                     match self.clients.iter().position(|c| c.is_none()) {
                         None => {
-                            let packet = Packet::ConnectionDenied;
+                            if self.global_sequence == u64::MAX
+                            {
+                                return Err(NetcodeError::DuplicatedSequence);
+                            }
+
+                            let packet = Packet::ConnectionDenied {
+                                server_nonce: pending.server_nonce
+                            };
+
                             let len = packet.encode(&mut self.out, self.protocol_id, Some((self.global_sequence, &pending.send_key)))?;
                             self.global_sequence += 1;
                             return Ok(ServerResult::PacketToSend {
@@ -488,6 +574,7 @@ impl NetcodeServer {
                         Some(client_index) => {
                             pending.state = ConnectionState::Connected;
                             pending.user_data = challenge_token.user_data;
+                            pending.last_packet_received_time = self.current_time;
                             pending.last_packet_send_time = self.current_time;
 
                             let packet = Packet::KeepAlive {
@@ -499,6 +586,13 @@ impl NetcodeServer {
 
                             let client_id: u64 = pending.client_id;
                             let user_data: [u8; NETCODE_USER_DATA_BYTES] = pending.user_data;
+
+                            let Some(entry) = self.connect_token_entries.get_mut(&pending.token_mac) else {
+                                return Ok(ServerResult::None);
+                            };
+
+                            entry.consumed = true;
+
                             self.clients[client_index] = Some(pending);
 
                             return Ok(ServerResult::ClientConnected {
@@ -523,7 +617,8 @@ impl NetcodeServer {
                 expire_timestamp,
                 xnonce,
                 version_info,
-            } => self.handle_connection_request(addr, version_info, protocol_id, expire_timestamp, xnonce, data),
+                client_salt
+            } => self.handle_connection_request(addr, version_info, protocol_id, expire_timestamp, xnonce, data, client_salt),
             _ => unreachable!("Decoding packet without key can only return ConnectionRequest packets"),
         }
     }
@@ -570,10 +665,21 @@ impl NetcodeServer {
 
     /// Advance the server current time, and remove any pending connections that have expired.
     pub fn update(&mut self, duration: Duration) {
+        let previous_timestamp = self.current_time.as_secs();
+
         self.current_time += duration;
 
-        for client in self.pending_clients.values_mut() {
-            if self.current_time.as_secs() > client.expire_timestamp {
+        let current_timestamp = self.current_time.as_secs();
+
+        if current_timestamp != previous_timestamp
+        {
+            self.connect_token_entries.retain(|_, entry| entry.expire_timestamp > current_timestamp);
+        }
+
+        for client in self.pending_clients.values_mut()
+        {
+            if current_timestamp >= client.expire_timestamp
+            {
                 log::debug!("Pending Client {} disconnected, connection token expired.", client.client_id);
                 client.state = ConnectionState::Disconnected;
             }
@@ -617,7 +723,7 @@ impl NetcodeServer {
                 let addr = client.addr;
                 self.clients[slot] = None;
 
-                let len = match packet.encode(&mut self.out, self.protocol_id, Some((sequence, &send_key))) {
+                let len = match encode_connection_packet(&packet, &mut self.out, self.protocol_id, sequence, &send_key) {
                     Err(e) => {
                         log::error!("Failed to encode disconnect packet: {}", e);
                         return ServerResult::ClientDisconnected {
@@ -642,7 +748,7 @@ impl NetcodeServer {
                     max_clients: self.max_clients as u32,
                 };
 
-                let len = match packet.encode(&mut self.out, self.protocol_id, Some((client.sequence, &client.send_key))) {
+                let len = match encode_connection_packet(&packet, &mut self.out, self.protocol_id, client.sequence, &client.send_key) {
                     Err(e) => {
                         log::error!("Failed to encode keep alive packet: {}", e);
                         return ServerResult::None;
@@ -674,7 +780,7 @@ impl NetcodeServer {
             let client = self.clients[slot].take().unwrap();
             let packet = Packet::Disconnect;
 
-            let len = match packet.encode(&mut self.out, self.protocol_id, Some((client.sequence, &client.send_key))) {
+            let len = match encode_connection_packet(&packet, &mut self.out, self.protocol_id, client.sequence, &client.send_key) {
                 Err(e) => {
                     log::error!("Failed to encode disconnect packet: {}", e);
                     return ServerResult::ClientDisconnected {
@@ -694,6 +800,16 @@ impl NetcodeServer {
 
         ServerResult::None
     }
+}
+
+fn encode_connection_packet(packet: &Packet<'_>, buffer: &mut [u8], protocol_id: u64, sequence: u64, key: &[u8; NETCODE_KEY_BYTES]) -> Result<usize, NetcodeError>
+{
+    if sequence >= HANDSHAKE_SEQUENCE_START
+    {
+        return Err(NetcodeError::DuplicatedSequence);
+    }
+
+    packet.encode(buffer, protocol_id, Some((sequence, key)))
 }
 
 fn find_client_mut_by_id(clients: &mut [Option<Connection>], client_id: u64) -> Option<&mut Connection> {
@@ -741,6 +857,9 @@ mod tests {
     #[test]
     fn server_connection() {
         let mut server = new_server();
+        let current_time = Duration::from_micros(1);
+        server.update(current_time);
+
         let server_addresses: Vec<SocketAddr> = server.addresses();
         let user_data = generate_random_bytes();
         let expire_seconds = 3;
@@ -748,7 +867,7 @@ mod tests {
         let timeout_seconds = 5;
         let client_addr: SocketAddr = "127.0.0.1:3000".parse().unwrap();
         let connect_token = ConnectToken::generate(
-            Duration::ZERO,
+            current_time,
             TEST_PROTOCOL_ID,
             expire_seconds,
             client_id,
@@ -758,8 +877,10 @@ mod tests {
             TEST_KEY,
         )
         .unwrap();
+
+        let original_token = connect_token.clone();
         let client_auth = ClientAuthentication::Secure { connect_token };
-        let mut client = NetcodeClient::new(Duration::ZERO, client_auth).unwrap();
+        let mut client = NetcodeClient::new(current_time, client_auth).unwrap();
         let (client_packet, _) = client.update(Duration::ZERO).unwrap();
 
         let result = server.process_packet(client_addr, client_packet);
@@ -833,6 +954,13 @@ mod tests {
         }
 
         assert!(!server.is_client_connected(client_id));
+
+        let packet = Packet::connection_request_from_token(&original_token, generate_random_bytes());
+        let mut buffer = [0u8; NETCODE_MAX_PACKET_BYTES];
+        let len = packet.encode(&mut buffer, TEST_PROTOCOL_ID, None).unwrap();
+
+        assert!(matches!(server.process_packet(client_addr, &mut buffer[..len]), ServerResult::None));
+        assert!(!server.is_client_connected(client_id));
     }
 
     #[test]
@@ -840,18 +968,95 @@ mod tests {
         let mut server = new_server();
 
         let client_addr: SocketAddr = "127.0.0.1:3000".parse().unwrap();
+        let mac = generate_random_bytes();
+
         let mut connect_token = ConnectTokenEntry {
-            time: Duration::ZERO,
             address: client_addr,
-            mac: generate_random_bytes(),
+            expire_timestamp: 60,
+            consumed: false
         };
         // Allow first entry
-        assert!(server.find_or_add_connect_token_entry(connect_token));
+        assert!(server.find_or_add_connect_token_entry(mac, connect_token));
         // Allow same token with the same address
-        assert!(server.find_or_add_connect_token_entry(connect_token));
+        assert!(server.find_or_add_connect_token_entry(mac, connect_token));
         connect_token.address = "127.0.0.1:3001".parse().unwrap();
 
         // Don't allow same token with different address
-        assert!(!server.find_or_add_connect_token_entry(connect_token));
+        assert!(!server.find_or_add_connect_token_entry(mac, connect_token));
+    }
+
+    #[test]
+    fn connect_token_server_restart()
+    {
+        let mut server = NetcodeServer::new(ServerConfig {
+            current_time: Duration::from_micros(1_500_000),
+            max_clients: 16,
+            protocol_id: TEST_PROTOCOL_ID,
+            public_addresses: vec!["127.0.0.1:5000".parse().unwrap()],
+            authentication: ServerAuthentication::Secure { private_key: *TEST_KEY }
+        });
+
+        server.update(Duration::from_micros(1));
+
+        let client_addr: SocketAddr = "127.0.0.1:3000".parse().unwrap();
+
+        for (timestamp, accepted) in [(1_499_999, false), (1_500_000, false), (1_500_001, true)]
+        {
+            let token = ConnectToken::generate(
+                Duration::from_micros(timestamp), TEST_PROTOCOL_ID, 60, 4,
+                5, server.addresses(), None, TEST_KEY
+            ).unwrap();
+
+            let packet = Packet::connection_request_from_token(&token, generate_random_bytes());
+            let mut buffer = [0u8; NETCODE_MAX_PACKET_BYTES];
+            let len = packet.encode(&mut buffer, TEST_PROTOCOL_ID, None).unwrap();
+
+            let result = server.process_packet_internal(client_addr, &mut buffer[..len]);
+
+            if accepted
+            {
+                assert!(matches!(result, Ok(ServerResult::PacketToSend { .. })));
+            }
+            else
+            {
+                assert!(matches!(result, Err(NetcodeError::Expired)));
+            }
+        }
+    }
+
+    #[test]
+    fn connect_token_history_capacity()
+    {
+        let mut server = new_server();
+
+        server.set_max_connect_token_entries(1);
+
+        let entry = ConnectTokenEntry {
+            address: "127.0.0.1:3000".parse().unwrap(),
+            expire_timestamp: 60,
+            consumed: false
+        };
+
+        let first_mac = [1u8; NETCODE_MAC_BYTES];
+        let second_mac = [2u8; NETCODE_MAC_BYTES];
+
+        assert!(server.find_or_add_connect_token_entry(first_mac, entry));
+        assert!(!server.find_or_add_connect_token_entry(second_mac, entry));
+        assert!(server.connect_token_entries.contains_key(&first_mac));
+
+        server.update(Duration::from_secs(59));
+
+        assert!(!server.find_or_add_connect_token_entry(second_mac, entry));
+
+        server.update(Duration::from_secs(1));
+
+        assert!(!server.connect_token_entries.contains_key(&first_mac));
+
+        let next_entry = ConnectTokenEntry {
+            expire_timestamp: 120,
+            ..entry
+        };
+
+        assert!(server.find_or_add_connect_token_entry(second_mac, next_entry));
     }
 }

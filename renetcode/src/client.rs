@@ -1,8 +1,9 @@
 use std::{error::Error, fmt, net::SocketAddr, time::Duration};
 
 use crate::{
-    packet::Packet, replay_protection::ReplayProtection, token::ConnectToken, NetcodeError, NETCODE_CHALLENGE_TOKEN_BYTES,
+    packet::{Packet, PacketType}, replay_protection::ReplayProtection, token::ConnectToken, NetcodeError, NETCODE_CHALLENGE_TOKEN_BYTES,
     NETCODE_KEY_BYTES, NETCODE_MAX_PACKET_BYTES, NETCODE_MAX_PAYLOAD_BYTES, NETCODE_SEND_RATE, NETCODE_USER_DATA_BYTES,
+    crypto::{derive_connection_key, generate_random_bytes}
 };
 
 /// The reason why a client is in error state
@@ -60,6 +61,10 @@ pub struct NetcodeClient {
     server_addr: SocketAddr,
     server_addr_index: usize,
     connect_token: ConnectToken,
+    client_salt: [u8; 8],
+    server_nonce: Option<[u8; 8]>,
+    send_key: [u8; NETCODE_KEY_BYTES],
+    receive_key: [u8; NETCODE_KEY_BYTES],
     challenge_token_sequence: u64,
     challenge_token_data: [u8; NETCODE_CHALLENGE_TOKEN_BYTES],
     max_clients: u32,
@@ -126,6 +131,10 @@ impl NetcodeClient {
             send_rate: NETCODE_SEND_RATE,
             challenge_token_data: [0u8; NETCODE_CHALLENGE_TOKEN_BYTES],
             connect_token,
+            client_salt: generate_random_bytes(),
+            server_nonce: None,
+            send_key: [0; NETCODE_KEY_BYTES],
+            receive_key: [0; NETCODE_KEY_BYTES],
             replay_protection: ReplayProtection::new(),
             out: [0u8; NETCODE_MAX_PACKET_BYTES],
         })
@@ -177,12 +186,19 @@ impl NetcodeClient {
     /// Returns a disconnect packet that should be sent to the server.
     pub fn disconnect(&mut self) -> Result<(SocketAddr, &mut [u8]), NetcodeError> {
         self.state = ClientState::Disconnected(DisconnectReason::DisconnectedByClient);
+
+        if self.server_nonce.is_none() {
+            return Err(NetcodeError::ClientNotConnected);
+        }
+
         let packet = Packet::Disconnect;
         let len = packet.encode(
             &mut self.out,
             self.connect_token.protocol_id,
-            Some((self.sequence, &self.connect_token.client_to_server_key)),
+            Some((self.sequence, &self.send_key))
         )?;
+
+        self.sequence += 1;
 
         Ok((self.server_addr, &mut self.out[..len]))
     }
@@ -191,10 +207,38 @@ impl NetcodeClient {
     /// server. If nothing is returned, it was a packet used for the internal protocol or an
     /// invalid packet.
     pub fn process_packet<'a>(&mut self, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
+        let packet_type = *buffer.first()? & 0x0f;
+        let server_nonce = Packet::server_nonce_from_header(buffer).ok()?;
+
+        let valid_packet = match self.state {
+            ClientState::SendingConnectionRequest => {
+                packet_type == PacketType::Challenge as u8 || packet_type == PacketType::ConnectionDenied as u8
+            }
+            ClientState::SendingConnectionResponse => {
+                packet_type == PacketType::KeepAlive as u8 ||
+                    (packet_type == PacketType::ConnectionDenied as u8 && server_nonce == self.server_nonce)
+            }
+            ClientState::Connected => {
+                packet_type == PacketType::KeepAlive as u8 || packet_type == PacketType::Payload as u8 ||
+                    packet_type == PacketType::Disconnect as u8
+            }
+            ClientState::Disconnected(_) => false
+        };
+
+        if !valid_packet {
+            return None;
+        }
+
+        let receive_key = if self.state == ClientState::SendingConnectionRequest {
+            derive_connection_key(&self.connect_token.server_to_client_key, &self.client_salt, &server_nonce?)
+        } else {
+            self.receive_key
+        };
+
         let packet = match Packet::decode(
             buffer,
             self.connect_token.protocol_id,
-            Some(&self.connect_token.server_to_client_key),
+            Some(&receive_key),
             Some(&mut self.replay_protection),
         ) {
             Ok((_, packet)) => packet,
@@ -206,17 +250,21 @@ impl NetcodeClient {
         log::trace!("Received packet from server: {:?}", packet.packet_type());
 
         match (packet, &self.state) {
-            (Packet::ConnectionDenied, ClientState::SendingConnectionRequest | ClientState::SendingConnectionResponse) => {
+            (Packet::ConnectionDenied { .. }, ClientState::SendingConnectionRequest | ClientState::SendingConnectionResponse) => {
                 self.state = ClientState::Disconnected(DisconnectReason::ConnectionDenied);
                 self.last_packet_received_time = self.current_time;
             }
             (
                 Packet::Challenge {
+                    server_nonce,
                     token_data,
                     token_sequence,
                 },
                 ClientState::SendingConnectionRequest,
             ) => {
+                self.server_nonce = Some(server_nonce);
+                self.send_key = derive_connection_key(&self.connect_token.client_to_server_key, &self.client_salt, &server_nonce);
+                self.receive_key = receive_key;
                 self.challenge_token_sequence = token_sequence;
                 self.last_packet_received_time = self.current_time;
                 self.last_packet_send_time = None;
@@ -226,7 +274,13 @@ impl NetcodeClient {
             (Packet::KeepAlive { .. }, ClientState::Connected) => {
                 self.last_packet_received_time = self.current_time;
             }
-            (Packet::KeepAlive { client_index, max_clients }, ClientState::SendingConnectionResponse) => {
+            (Packet::KeepAlive { client_index, max_clients }, ClientState::SendingConnectionResponse) =>
+            {
+                if max_clients == 0 || client_index >= max_clients
+                {
+                    return None;
+                }
+
                 self.last_packet_received_time = self.current_time;
                 self.max_clients = max_clients;
                 self.client_index = client_index;
@@ -260,7 +314,7 @@ impl NetcodeClient {
         let len = packet.encode(
             &mut self.out,
             self.connect_token.protocol_id,
-            Some((self.sequence, &self.connect_token.client_to_server_key)),
+            Some((self.sequence, &self.send_key))
         )?;
         self.sequence += 1;
         self.last_packet_send_time = Some(self.current_time);
@@ -314,6 +368,13 @@ impl NetcodeClient {
                             self.last_packet_send_time = None;
                             self.last_packet_received_time = self.current_time;
                             self.challenge_token_sequence = 0;
+                            self.challenge_token_data = [0; NETCODE_CHALLENGE_TOKEN_BYTES];
+                            self.client_salt = generate_random_bytes();
+                            self.server_nonce = None;
+                            self.send_key = [0; NETCODE_KEY_BYTES];
+                            self.receive_key = [0; NETCODE_KEY_BYTES];
+                            self.sequence = 0;
+                            self.replay_protection = ReplayProtection::new();
 
                             return Ok(());
                         }
@@ -347,7 +408,7 @@ impl NetcodeClient {
             self.last_packet_send_time = Some(self.current_time);
         }
         let packet = match self.state {
-            ClientState::SendingConnectionRequest => Packet::connection_request_from_token(&self.connect_token),
+            ClientState::SendingConnectionRequest => Packet::connection_request_from_token(&self.connect_token, self.client_salt),
             ClientState::SendingConnectionResponse => Packet::Response {
                 token_sequence: self.challenge_token_sequence,
                 token_data: self.challenge_token_data,
@@ -359,15 +420,25 @@ impl NetcodeClient {
             _ => return None,
         };
 
+        let crypto_info = if self.state == ClientState::SendingConnectionRequest {
+            None
+        } else {
+            Some((self.sequence, &self.send_key))
+        };
+
         let result = packet.encode(
             &mut self.out,
             self.connect_token.protocol_id,
-            Some((self.sequence, &self.connect_token.client_to_server_key)),
+            crypto_info
         );
         match result {
             Err(_) => None,
             Ok(encoded) => {
-                self.sequence += 1;
+                if crypto_info.is_some()
+                {
+                    self.sequence += 1;
+                }
+
                 Some((&mut self.out[..encoded], self.server_addr))
             }
         }
@@ -403,6 +474,7 @@ mod tests {
         .unwrap();
         let server_key = connect_token.server_to_client_key;
         let client_key = connect_token.client_to_server_key;
+        let token_mac = connect_token.private_data[connect_token.private_data.len() - crate::NETCODE_MAC_BYTES..].try_into().unwrap();
         let authentication = ClientAuthentication::Secure { connect_token };
         let mut client = NetcodeClient::new(Duration::ZERO, authentication).unwrap();
         let (packet_buffer, _) = client.update(Duration::ZERO).unwrap();
@@ -411,11 +483,15 @@ mod tests {
         assert_eq!(0, r_sequence);
         assert!(matches!(packet, Packet::ConnectionRequest { .. }));
 
+        let server_nonce = generate_random_bytes();
+        let server_key = derive_connection_key(&server_key, &client.client_salt, &server_nonce);
+        let client_key = derive_connection_key(&client_key, &client.client_salt, &server_nonce);
+
         let challenge_sequence = 7;
         let user_data = generate_random_bytes();
         let challenge_key = generate_random_bytes();
-        let challenge_packet = Packet::generate_challenge(client_id, &user_data, challenge_sequence, &challenge_key).unwrap();
-        let len = challenge_packet.encode(&mut buffer, protocol_id, Some((0, &server_key))).unwrap();
+        let challenge_packet = Packet::generate_challenge(client_id, &user_data, challenge_sequence, &challenge_key, server_nonce, &token_mac).unwrap();
+        let len = challenge_packet.encode(&mut buffer, protocol_id, Some((1 << 63, &server_key))).unwrap();
         client.process_packet(&mut buffer[..len]);
         assert_eq!(ClientState::SendingConnectionResponse, client.state);
 
@@ -426,14 +502,14 @@ mod tests {
         let max_clients = 4;
         let client_index = 2;
         let keep_alive_packet = Packet::KeepAlive { max_clients, client_index };
-        let len = keep_alive_packet.encode(&mut buffer, protocol_id, Some((1, &server_key))).unwrap();
+        let len = keep_alive_packet.encode(&mut buffer, protocol_id, Some((0, &server_key))).unwrap();
         client.process_packet(&mut buffer[..len]);
 
         assert_eq!(client.state, ClientState::Connected);
 
         let payload = vec![7u8; 500];
         let payload_packet = Packet::Payload(&payload[..]);
-        let len = payload_packet.encode(&mut buffer, protocol_id, Some((2, &server_key))).unwrap();
+        let len = payload_packet.encode(&mut buffer, protocol_id, Some((1, &server_key))).unwrap();
 
         let payload_client = client.process_packet(&mut buffer[..len]).unwrap();
         assert_eq!(payload, payload_client);

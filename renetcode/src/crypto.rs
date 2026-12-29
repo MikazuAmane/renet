@@ -1,5 +1,6 @@
 use chacha20poly1305::aead::{rand_core::RngCore, OsRng};
 use chacha20poly1305::{AeadInPlace, ChaCha20Poly1305, Error as CryptoError, Key, KeyInit, Nonce, Tag, XChaCha20Poly1305, XNonce};
+use chacha20::{hchacha, cipher::consts::U10};
 
 use crate::NETCODE_MAC_BYTES;
 
@@ -63,6 +64,15 @@ pub fn generate_random_bytes<const N: usize>() -> [u8; N] {
     bytes
 }
 
+pub(crate) fn derive_connection_key(key: &[u8; 32], client_salt: &[u8; 8], server_nonce: &[u8; 8]) -> [u8; 32]
+{
+    let mut input = [0u8; 16];
+    input[..8].copy_from_slice(client_salt);
+    input[8..].copy_from_slice(server_nonce);
+
+    hchacha::<U10>(key.into(), (&input).into()).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -80,5 +90,20 @@ mod tests {
         encrypt_in_place(&mut data, sequence, key, aad).unwrap();
         dencrypted_in_place(&mut data, sequence, key, aad).unwrap();
         assert_eq!(&data[..data_len], b"some packet data");
+    }
+
+    #[test]
+    fn connection_key_derivation()
+    {
+        let key = [1u8; 32];
+        let client_salt = [2u8; 8];
+        let server_nonce = [3u8; 8];
+
+        let derived_key = derive_connection_key(&key, &client_salt, &server_nonce);
+
+        assert_ne!(derived_key, key);
+        assert_eq!(derived_key, derive_connection_key(&key, &client_salt, &server_nonce));
+        assert_ne!(derived_key, derive_connection_key(&key, &[4u8; 8], &server_nonce));
+        assert_ne!(derived_key, derive_connection_key(&key, &client_salt, &[4u8; 8]));
     }
 }

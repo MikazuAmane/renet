@@ -39,6 +39,7 @@ pub struct ConnectToken {
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PrivateConnectToken {
     pub client_id: u64,       // globally unique identifier for an authenticated client
+    pub create_timestamp_us: u64,
     pub timeout_seconds: i32, // timeout in seconds. negative values disable timeout (dev only)
     pub server_addresses: [Option<SocketAddr>; 32],
     pub client_to_server_key: [u8; NETCODE_KEY_BYTES],
@@ -96,9 +97,11 @@ impl ConnectToken {
         user_data: Option<&[u8; NETCODE_USER_DATA_BYTES]>,
         private_key: &[u8; NETCODE_KEY_BYTES],
     ) -> Result<Self, TokenGenerationError> {
+        let create_timestamp = current_time.as_secs();
         let expire_timestamp = current_time.as_secs() + expire_seconds;
 
-        let private_connect_token = PrivateConnectToken::generate(client_id, timeout_seconds, server_addresses, user_data)?;
+        let create_timestamp_us = u64::try_from(current_time.as_micros()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+        let private_connect_token = PrivateConnectToken::generate(client_id, create_timestamp_us, timeout_seconds, server_addresses, user_data)?;
         let mut private_data = [0u8; NETCODE_CONNECT_TOKEN_PRIVATE_BYTES];
         let xnonce = generate_random_bytes();
         private_connect_token.encode(&mut private_data, protocol_id, expire_timestamp, &xnonce, private_key)?;
@@ -108,7 +111,7 @@ impl ConnectToken {
             version_info: *NETCODE_VERSION_INFO,
             protocol_id,
             private_data,
-            create_timestamp: current_time.as_secs(),
+            create_timestamp,
             expire_timestamp,
             xnonce,
             server_addresses: private_connect_token.server_addresses,
@@ -171,6 +174,7 @@ impl ConnectToken {
 impl PrivateConnectToken {
     fn generate(
         client_id: u64,
+        create_timestamp_us: u64,
         timeout_seconds: i32,
         server_addresses: Vec<SocketAddr>,
         user_data: Option<&[u8; NETCODE_USER_DATA_BYTES]>,
@@ -197,6 +201,7 @@ impl PrivateConnectToken {
 
         Ok(Self {
             client_id,
+            create_timestamp_us,
             timeout_seconds,
             server_addresses: server_addresses_arr,
             client_to_server_key,
@@ -207,6 +212,7 @@ impl PrivateConnectToken {
 
     fn write(&self, writer: &mut impl io::Write) -> Result<(), io::Error> {
         writer.write_all(&self.client_id.to_le_bytes())?;
+        writer.write_all(&self.create_timestamp_us.to_le_bytes())?;
         writer.write_all(&self.timeout_seconds.to_le_bytes())?;
         write_server_addresses(writer, &self.server_addresses)?;
         writer.write_all(&self.client_to_server_key)?;
@@ -218,6 +224,7 @@ impl PrivateConnectToken {
 
     fn read(src: &mut impl io::Read) -> Result<Self, io::Error> {
         let client_id = read_u64(src)?;
+        let create_timestamp_us = read_u64(src)?;
         let timeout_seconds = read_i32(src)?;
         let server_addresses = read_server_addresses(src)?;
         let mut client_to_server_key = [0u8; 32];
@@ -231,6 +238,7 @@ impl PrivateConnectToken {
 
         Ok(Self {
             client_id,
+            create_timestamp_us,
             timeout_seconds,
             server_addresses,
             client_to_server_key,
@@ -350,7 +358,7 @@ mod tests {
     #[test]
     fn private_connect_token_serialization() {
         let hosts: Vec<SocketAddr> = vec!["127.0.0.1:8080".parse().unwrap(), "127.0.0.2:3000".parse().unwrap()];
-        let token = PrivateConnectToken::generate(1, 5, hosts, Some(&generate_random_bytes())).unwrap();
+        let token = PrivateConnectToken::generate(1, 100, 5, hosts, Some(&generate_random_bytes())).unwrap();
         let mut buffer: Vec<u8> = vec![];
 
         token.write(&mut buffer).unwrap();
@@ -362,7 +370,7 @@ mod tests {
     #[test]
     fn private_connect_token_encode_decode() {
         let hosts: Vec<SocketAddr> = vec!["127.0.0.1:8080".parse().unwrap(), "127.0.0.2:3000".parse().unwrap()];
-        let token = PrivateConnectToken::generate(1, 5, hosts, Some(&generate_random_bytes())).unwrap();
+        let token = PrivateConnectToken::generate(1, 100, 5, hosts, Some(&generate_random_bytes())).unwrap();
         let key = b"an example very very secret key."; // 32-bytes
         let protocol_id = 12;
         let expire_timestamp = 0;
